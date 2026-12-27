@@ -26,6 +26,8 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
   Key _streamKey = UniqueKey();
   bool _isStreamActive = true;
   Timer? _retryTimer;
+  bool _isScanning = false;
+  Timer? _scanTimer;
 
   List<Map<String, dynamic>> _recognizedFaces = [];
 
@@ -36,7 +38,8 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
     super.initState();
     _loadData();
     _listenMQTT();
-    DeviceConfigService.instance.aiServerNotifier.addListener(_onAiServerChanged);
+    DeviceConfigService.instance.aiServerNotifier
+        .addListener(_onAiServerChanged);
   }
 
   void _onAiServerChanged() {
@@ -45,9 +48,11 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
 
   @override
   void dispose() {
-    DeviceConfigService.instance.aiServerNotifier.removeListener(_onAiServerChanged);
+    DeviceConfigService.instance.aiServerNotifier
+        .removeListener(_onAiServerChanged);
     _mqttFaceSub?.cancel();
     _retryTimer?.cancel();
+    _scanTimer?.cancel();
     super.dispose();
   }
 
@@ -55,10 +60,12 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
     MQTTService().connect().then((_) {
       _mqttFaceSub = MQTTService().faceRecognitionStream.listen((event) {
         final topic = event['topic'] as String;
-        final data  = event['data']  as Map<String, dynamic>;
+        final data = event['data'] as Map<String, dynamic>;
 
         if (topic == AppConfig.topicFaceAlert) {
-          DatabaseHelper.instance.addLog('Cảnh báo: Người lạ', 'Phát hiện khuôn mặt không xác định tại cửa', userId: AuthService.instance.userId);
+          DatabaseHelper.instance.addLog('Cảnh báo: Người lạ',
+              'Phát hiện khuôn mặt không xác định tại cửa',
+              userId: AuthService.instance.userId);
           if (mounted) {
             _showBanner('CẢNH BÁO: Phát hiện người lạ!', AppColors.error);
             setState(() => _recognizedFaces = [data]);
@@ -66,15 +73,20 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
         } else if (topic == AppConfig.topicFaceResult) {
           final matched = data['matched'] as bool? ?? false;
           if (matched) {
-            final name       = data['name'] as String? ?? '';
+            _stopFaceScanIndicator();
+            final name = data['name'] as String? ?? '';
             final confidence = data['confidence'] != null
                 ? '${((data['confidence'] as num) * 100).toStringAsFixed(0)}%'
                 : '';
-            DatabaseHelper.instance.addLog('Nhận diện thành công', '$name tại cửa · $confidence', userId: AuthService.instance.userId);
+            DatabaseHelper.instance.addLog(
+                'Nhận diện thành công', '$name tại cửa · $confidence',
+                userId: AuthService.instance.userId);
           }
           if (mounted) {
             _showBanner(
-              matched ? 'Xin chào ${data['name']}! Chào mừng về nhà 👋' : 'Người lạ tại cửa',
+              matched
+                  ? 'Xin chào ${data['name']}! Chào mừng về nhà 👋'
+                  : 'Người lạ tại cửa',
               matched ? AppColors.success : AppColors.error,
             );
             setState(() => _recognizedFaces = [data]);
@@ -85,7 +97,8 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
         }
 
         DatabaseHelper.instance.getLogs(limit: 30).then((logs) {
-          if (mounted) setState(() => _logs = logs.map(LogEntry.fromMap).toList());
+          if (mounted)
+            setState(() => _logs = logs.map(LogEntry.fromMap).toList());
         });
       });
     });
@@ -94,6 +107,52 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
   void _reconnectStream() {
     _retryTimer?.cancel();
     setState(() => _streamKey = UniqueKey());
+  }
+
+  Future<void> _toggleFaceScan() async {
+    final wasScanning = _isScanning;
+    final url = wasScanning ? AppConfig.scanStopUrl : AppConfig.scanStartUrl;
+    setState(() => _isScanning = !_isScanning);
+    try {
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'duration': 15}),
+          )
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200 && mounted) {
+        setState(() => _isScanning = wasScanning);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Lỗi điều khiển quét: ${res.statusCode}')),
+        );
+        return;
+      }
+      if (!mounted) return;
+      _scanTimer?.cancel();
+      if (wasScanning) {
+        _scanTimer = null;
+      } else {
+        _scanTimer = Timer(const Duration(seconds: 15), _stopFaceScanIndicator);
+      }
+    } catch (e) {
+      if (!wasScanning) {
+        _scanTimer?.cancel();
+        _scanTimer = null;
+      }
+      if (mounted) {
+        setState(() => _isScanning = wasScanning);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Không kết nối được AI Server')),
+        );
+      }
+    }
+  }
+
+  void _stopFaceScanIndicator() {
+    _scanTimer?.cancel();
+    _scanTimer = null;
+    if (mounted && _isScanning) setState(() => _isScanning = false);
   }
 
   void _onStreamError() {
@@ -124,7 +183,8 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
     final logs = await DatabaseHelper.instance.getLogs(limit: 30);
     if (!mounted) return;
     if (logs.isEmpty) {
-      await DatabaseHelper.instance.addLog('Hệ thống khởi động', 'Smart Home ESP32-CAM online');
+      await DatabaseHelper.instance
+          .addLog('Hệ thống khởi động', 'Smart Home ESP32-CAM online');
       final fresh = await DatabaseHelper.instance.getLogs(limit: 30);
       if (mounted) setState(() => _logs = fresh.map(LogEntry.fromMap).toList());
     } else {
@@ -148,6 +208,10 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                 child: _buildCameraUrlTile(ac),
               ),
             ),
+            SliverToBoxAdapter(child: const SizedBox(height: 16)),
+            SliverToBoxAdapter(child: _buildCameraFeed(ac)),
+            SliverToBoxAdapter(child: const SizedBox(height: 16)),
+            SliverToBoxAdapter(child: _buildActionButtons(ac)),
             SliverToBoxAdapter(child: const SizedBox(height: 24)),
             SliverToBoxAdapter(child: _buildActivitySection(ac)),
             SliverToBoxAdapter(child: const SizedBox(height: 24)),
@@ -166,9 +230,14 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Front Door', style: TextStyle(color: ac.textPrimary, fontSize: 22, fontWeight: FontWeight.bold)),
+              Text('Front Door',
+                  style: TextStyle(
+                      color: ac.textPrimary,
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold)),
               const SizedBox(height: 2),
-              Text('Security Camera', style: TextStyle(color: ac.textSecondary, fontSize: 13)),
+              Text('Security Camera',
+                  style: TextStyle(color: ac.textSecondary, fontSize: 13)),
             ],
           ),
           Row(
@@ -182,12 +251,14 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: ac.border),
                   ),
-                  child: Icon(Icons.refresh_rounded, color: ac.textSecondary, size: 20),
+                  child: Icon(Icons.refresh_rounded,
+                      color: ac.textSecondary, size: 20),
                 ),
               ),
               const SizedBox(width: 10),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 decoration: BoxDecoration(
                   color: AppColors.error.withOpacity(0.15),
                   borderRadius: BorderRadius.circular(12),
@@ -197,11 +268,18 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Container(
-                      width: 7, height: 7,
-                      decoration: const BoxDecoration(color: AppColors.error, shape: BoxShape.circle),
+                      width: 7,
+                      height: 7,
+                      decoration: const BoxDecoration(
+                          color: AppColors.error, shape: BoxShape.circle),
                     ),
                     const SizedBox(width: 6),
-                    const Text('LIVE', style: TextStyle(color: AppColors.error, fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1)),
+                    const Text('LIVE',
+                        style: TextStyle(
+                            color: AppColors.error,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1)),
                   ],
                 ),
               ),
@@ -228,31 +306,44 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                   key: _streamKey,
                   stream: AppConfig.streamUrl,
                   error: (ctx, err, stack) {
-                    WidgetsBinding.instance.addPostFrameCallback((_) => _onStreamError());
+                    WidgetsBinding.instance
+                        .addPostFrameCallback((_) => _onStreamError());
                     return _buildStreamError(ac);
                   },
                 ),
-
-              Positioned(top: 14, left: 14, child: _cornerMark(top: true, left: true)),
-              Positioned(top: 14, right: 14, child: _cornerMark(top: true, left: false)),
-              Positioned(bottom: 14, left: 14, child: _cornerMark(top: false, left: true)),
-              Positioned(bottom: 14, right: 14, child: _cornerMark(top: false, left: false)),
-
               Positioned(
-                top: 36, left: 36,
+                  top: 14, left: 14, child: _cornerMark(top: true, left: true)),
+              Positioned(
+                  top: 14,
+                  right: 14,
+                  child: _cornerMark(top: true, left: false)),
+              Positioned(
+                  bottom: 14,
+                  left: 14,
+                  child: _cornerMark(top: false, left: true)),
+              Positioned(
+                  bottom: 14,
+                  right: 14,
+                  child: _cornerMark(top: false, left: false)),
+              Positioned(
+                top: 36,
+                left: 36,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    _glassPill(Icons.wifi_rounded, 'Direct Stream', AppColors.info),
+                    _glassPill(
+                        Icons.wifi_rounded, 'Direct Stream', AppColors.info),
                     const SizedBox(height: 8),
-                    _glassPill(Icons.memory_rounded, 'ESP32-CAM', Colors.white60),
+                    _glassPill(
+                        Icons.memory_rounded, 'ESP32-CAM', Colors.white60),
                   ],
                 ),
               ),
-
               if (_recognizedFaces.isNotEmpty)
                 Positioned(
-                  bottom: 14, left: 14, right: 14,
+                  bottom: 14,
+                  left: 14,
+                  right: 14,
                   child: _buildFaceOverlay(),
                 ),
             ],
@@ -269,15 +360,19 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(hasIp ? Icons.videocam_off_rounded : Icons.wifi_off_rounded, color: ac.iconFaint, size: 44),
+          Icon(hasIp ? Icons.videocam_off_rounded : Icons.wifi_off_rounded,
+              color: ac.iconFaint, size: 44),
           const SizedBox(height: 12),
           Text(
             hasIp ? 'Camera offline' : 'Chưa cấu hình ESP32',
-            style: TextStyle(color: ac.iconMuted, fontSize: 14, fontWeight: FontWeight.w600),
+            style: TextStyle(
+                color: ac.iconMuted, fontSize: 14, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 4),
           Text(
-            hasIp ? AppConfig.streamUrl : 'Vào Devices → BLE WiFi Setup để kết nối ESP32',
+            hasIp
+                ? AppConfig.streamUrl
+                : 'Vào Devices → BLE WiFi Setup để kết nối ESP32',
             style: TextStyle(color: ac.iconFaint, fontSize: 10),
             textAlign: TextAlign.center,
           ),
@@ -295,7 +390,11 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                 children: [
                   Icon(Icons.refresh_rounded, color: ac.accentLight, size: 16),
                   const SizedBox(width: 8),
-                  Text('Reconnect', style: TextStyle(color: ac.accentLight, fontSize: 13, fontWeight: FontWeight.bold)),
+                  Text('Reconnect',
+                      style: TextStyle(
+                          color: ac.accentLight,
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold)),
                 ],
               ),
             ),
@@ -329,12 +428,16 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                   children: [
                     Text(
                       _recognizedFaces.first['name'] as String,
-                      style: TextStyle(color: _faceOverlayColor, fontSize: 13, fontWeight: FontWeight.bold),
+                      style: TextStyle(
+                          color: _faceOverlayColor,
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold),
                     ),
                     if ((_recognizedFaces.first['matched'] as bool?) == true)
                       Text(
                         'Độ chính xác: ${((_recognizedFaces.first['confidence'] as double) * 100).toStringAsFixed(0)}%',
-                        style: const TextStyle(color: Colors.white60, fontSize: 10),
+                        style: const TextStyle(
+                            color: Colors.white60, fontSize: 10),
                       ),
                   ],
                 ),
@@ -355,60 +458,104 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
   IconData get _faceOverlayIcon {
     final matched = _recognizedFaces.first['matched'];
     if (matched == null) return Icons.face_retouching_natural;
-    return (matched as bool) ? Icons.check_circle_rounded : Icons.warning_amber_rounded;
+    return (matched as bool)
+        ? Icons.check_circle_rounded
+        : Icons.warning_amber_rounded;
   }
 
   Widget _glassPill(IconData icon, String text, Color iconColor) => ClipRRect(
-    borderRadius: BorderRadius.circular(20),
-    child: BackdropFilter(
-      filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: Colors.black.withOpacity(0.35),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Colors.white.withOpacity(0.1)),
+        borderRadius: BorderRadius.circular(20),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.black.withOpacity(0.35),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Colors.white.withOpacity(0.1)),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, color: iconColor, size: 13),
+                const SizedBox(width: 6),
+                Text(text,
+                    style: const TextStyle(color: Colors.white, fontSize: 11)),
+              ],
+            ),
+          ),
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: iconColor, size: 13),
-            const SizedBox(width: 6),
-            Text(text, style: const TextStyle(color: Colors.white, fontSize: 11)),
-          ],
-        ),
-      ),
-    ),
-  );
+      );
 
   Widget _cornerMark({required bool top, required bool left}) => Container(
-    width: 14, height: 14,
-    decoration: BoxDecoration(
-      border: Border(
-        top: top ? const BorderSide(color: Colors.white60, width: 2) : BorderSide.none,
-        bottom: !top ? const BorderSide(color: Colors.white60, width: 2) : BorderSide.none,
-        left: left ? const BorderSide(color: Colors.white60, width: 2) : BorderSide.none,
-        right: !left ? const BorderSide(color: Colors.white60, width: 2) : BorderSide.none,
-      ),
-    ),
-  );
+        width: 14,
+        height: 14,
+        decoration: BoxDecoration(
+          border: Border(
+            top: top
+                ? const BorderSide(color: Colors.white60, width: 2)
+                : BorderSide.none,
+            bottom: !top
+                ? const BorderSide(color: Colors.white60, width: 2)
+                : BorderSide.none,
+            left: left
+                ? const BorderSide(color: Colors.white60, width: 2)
+                : BorderSide.none,
+            right: !left
+                ? const BorderSide(color: Colors.white60, width: 2)
+                : BorderSide.none,
+          ),
+        ),
+      );
 
   Widget _buildActionButtons(AC ac) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20),
-      child: Row(
+      child: Column(
         children: [
-          Expanded(child: _actionBtn(ac, 'Members', Icons.people_alt_rounded, ac.accentLight, isPrimary: true, onTap: _goToMembers)),
-          const SizedBox(width: 12),
-          Expanded(child: _actionBtn(ac, 'Snapshot', Icons.camera_alt_rounded, AppColors.info, onTap: _takeSnapshot)),
-          const SizedBox(width: 12),
-          Expanded(child: _actionBtn(ac, 'Alarm', Icons.campaign_rounded, AppColors.warning)),
+          Row(
+            children: [
+              Expanded(
+                  child: _actionBtn(
+                      ac, 'Members', Icons.people_alt_rounded, ac.accentLight,
+                      isPrimary: true, onTap: _goToMembers)),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: _actionBtn(
+                      ac, 'Snapshot', Icons.camera_alt_rounded, AppColors.info,
+                      onTap: _takeSnapshot)),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: _actionBtn(
+                      ac, 'Alarm', Icons.campaign_rounded, AppColors.warning)),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Center(
+            child: ElevatedButton.icon(
+              onPressed: _toggleFaceScan,
+              icon: Icon(_isScanning
+                  ? Icons.stop_circle
+                  : Icons.face_retouching_natural),
+              label: Text(_isScanning ? 'Dừng quét' : 'Quét mở cửa'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isScanning ? Colors.red : Colors.green,
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 40),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _actionBtn(AC ac, String label, IconData icon, Color color, {bool isPrimary = false, VoidCallback? onTap}) {
+  Widget _actionBtn(AC ac, String label, IconData icon, Color color,
+      {bool isPrimary = false, VoidCallback? onTap}) {
     return GestureDetector(
       onTap: onTap,
       child: Container(
@@ -416,13 +563,18 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
         decoration: BoxDecoration(
           color: isPrimary ? ac.accentDim : ac.card,
           borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: isPrimary ? ac.accentLight.withOpacity(0.4) : ac.border),
+          border: Border.all(
+              color: isPrimary ? ac.accentLight.withOpacity(0.4) : ac.border),
         ),
         child: Column(
           children: [
             Icon(icon, color: color, size: 24),
             const SizedBox(height: 8),
-            Text(label, style: TextStyle(color: isPrimary ? ac.accentLight : ac.textSecondary, fontSize: 12, fontWeight: FontWeight.w600)),
+            Text(label,
+                style: TextStyle(
+                    color: isPrimary ? ac.accentLight : ac.textSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600)),
           ],
         ),
       ),
@@ -446,11 +598,18 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text('Recent Activity', style: TextStyle(color: ac.textPrimary, fontSize: 17, fontWeight: FontWeight.bold)),
+                  Text('Recent Activity',
+                      style: TextStyle(
+                          color: ac.textPrimary,
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold)),
                   Container(
                     padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(color: ac.cardElevated, borderRadius: BorderRadius.circular(10)),
-                    child: Icon(Icons.filter_list_rounded, color: ac.textSecondary, size: 16),
+                    decoration: BoxDecoration(
+                        color: ac.cardElevated,
+                        borderRadius: BorderRadius.circular(10)),
+                    child: Icon(Icons.filter_list_rounded,
+                        color: ac.textSecondary, size: 16),
                   ),
                 ],
               ),
@@ -458,7 +617,8 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
             if (_logs.isEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-                child: Text('No activity yet', style: TextStyle(color: ac.textSecondary)),
+                child: Text('No activity yet',
+                    style: TextStyle(color: ac.textSecondary)),
               )
             else
               ..._logs.take(8).map((log) => _buildLogItem(ac, log)),
@@ -470,8 +630,16 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
   }
 
   Widget _buildLogItem(AC ac, LogEntry log) {
-    final color = log.isSuccess ? AppColors.success : log.isWarning ? AppColors.warning : ac.textSecondary;
-    final icon = log.isSuccess ? Icons.check_circle_rounded : log.isWarning ? Icons.warning_amber_rounded : Icons.info_outline_rounded;
+    final color = log.isSuccess
+        ? AppColors.success
+        : log.isWarning
+            ? AppColors.warning
+            : ac.textSecondary;
+    final icon = log.isSuccess
+        ? Icons.check_circle_rounded
+        : log.isWarning
+            ? Icons.warning_amber_rounded
+            : Icons.info_outline_rounded;
 
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
@@ -484,7 +652,9 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
         children: [
           Container(
             padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
+            decoration: BoxDecoration(
+                color: color.withOpacity(0.12),
+                borderRadius: BorderRadius.circular(10)),
             child: Icon(icon, color: color, size: 16),
           ),
           const SizedBox(width: 12),
@@ -492,26 +662,37 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(log.action, style: TextStyle(color: ac.textPrimary, fontSize: 13, fontWeight: FontWeight.w600)),
+                Text(log.action,
+                    style: TextStyle(
+                        color: ac.textPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600)),
                 const SizedBox(height: 2),
-                Text(log.detail, style: TextStyle(color: ac.textSecondary, fontSize: 11), maxLines: 1, overflow: TextOverflow.ellipsis),
+                Text(log.detail,
+                    style: TextStyle(color: ac.textSecondary, fontSize: 11),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis),
               ],
             ),
           ),
           const SizedBox(width: 8),
-          Text(log.timeString, style: TextStyle(color: ac.textSecondary, fontSize: 11)),
+          Text(log.timeString,
+              style: TextStyle(color: ac.textSecondary, fontSize: 11)),
         ],
       ),
     );
   }
 
   void _goToMembers() {
-    Navigator.push(context, MaterialPageRoute(builder: (_) => const MembersScreen()));
+    Navigator.push(
+        context, MaterialPageRoute(builder: (_) => const MembersScreen()));
   }
 
   Future<void> _takeSnapshot() async {
     try {
-      final res = await http.get(Uri.parse(AppConfig.captureUrl)).timeout(const Duration(seconds: 5));
+      final res = await http
+          .get(Uri.parse(AppConfig.captureUrl))
+          .timeout(const Duration(seconds: 5));
       if (res.statusCode == 200) {
         final b64 = base64Encode(res.bodyBytes);
         await DatabaseHelper.instance.addLog('Snapshot', 'Chụp ảnh thủ công');
@@ -522,7 +703,8 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
             context: context,
             builder: (_) => Dialog(
               backgroundColor: ac.card,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20)),
               child: Padding(
                 padding: const EdgeInsets.all(12),
                 child: Column(
@@ -533,7 +715,10 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                       child: Image.memory(res.bodyBytes, fit: BoxFit.contain),
                     ),
                     const SizedBox(height: 12),
-                    TextButton(onPressed: () => Navigator.pop(context), child: Text('Đóng', style: TextStyle(color: ac.accentLight))),
+                    TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: Text('Đóng',
+                            style: TextStyle(color: ac.accentLight))),
                   ],
                 ),
               ),
@@ -563,21 +748,27 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
             Row(
               children: [
                 Container(
-                  width: 36, height: 36,
+                  width: 36,
+                  height: 36,
                   decoration: BoxDecoration(
                     color: ac.cameraColor.withOpacity(0.12),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: Icon(Icons.videocam_rounded, color: ac.cameraColor, size: 18),
+                  child: Icon(Icons.videocam_rounded,
+                      color: ac.cameraColor, size: 18),
                 ),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('Cấu hình mạng', style: TextStyle(color: ac.textPrimary, fontSize: 14)),
+                      Text('Cấu hình mạng',
+                          style:
+                              TextStyle(color: ac.textPrimary, fontSize: 14)),
                       Text(
-                        hasUrl ? '${cfg.esp32Ip}:${cfg.esp32Port}' : 'Tự động (cùng mạng WiFi)',
+                        hasUrl
+                            ? '${cfg.esp32Ip}:${cfg.esp32Port}'
+                            : 'Tự động (cùng mạng WiFi)',
                         style: TextStyle(
                           color: hasUrl ? ac.cameraColor : ac.textSecondary,
                           fontSize: 11,
@@ -589,13 +780,19 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                 GestureDetector(
                   onTap: _showCameraUrlDialog,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     decoration: BoxDecoration(
                       color: ac.cameraColor.withOpacity(0.12),
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: ac.cameraColor.withOpacity(0.3)),
+                      border:
+                          Border.all(color: ac.cameraColor.withOpacity(0.3)),
                     ),
-                    child: Text('Sửa', style: TextStyle(color: ac.cameraColor, fontSize: 12, fontWeight: FontWeight.bold)),
+                    child: Text('Sửa',
+                        style: TextStyle(
+                            color: ac.cameraColor,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold)),
                   ),
                 ),
               ],
@@ -606,8 +803,9 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                 onTap: () async {
                   await cfg.saveEsp32Ip('', port: 81);
                   setState(() {});
-                  if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Đã xoá — dùng mDNS tự động')));
+                  if (mounted)
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                        content: Text('Đã xoá — dùng mDNS tự động')));
                 },
                 child: Row(
                   children: [
@@ -636,12 +834,15 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
       builder: (ctx) => AlertDialog(
         backgroundColor: ac.card,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Text('Cấu hình mạng', style: TextStyle(color: ac.textPrimary, fontWeight: FontWeight.bold)),
+        title: Text('Cấu hình mạng',
+            style:
+                TextStyle(color: ac.textPrimary, fontWeight: FontWeight.bold)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Nhập IP local hoặc URL Ngrok:', style: TextStyle(color: ac.textSecondary, fontSize: 12)),
+            Text('Nhập IP local hoặc URL Ngrok:',
+                style: TextStyle(color: ac.textSecondary, fontSize: 12)),
             const SizedBox(height: 4),
             Text('VD: 192.168.1.100:81\nVD: abc123.ngrok.io',
                 style: TextStyle(color: ac.textDim, fontSize: 11)),
@@ -657,7 +858,8 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                 border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(12),
                     borderSide: BorderSide.none),
-                prefixIcon: Icon(Icons.link_rounded, color: ac.cameraColor, size: 18),
+                prefixIcon:
+                    Icon(Icons.link_rounded, color: ac.cameraColor, size: 18),
               ),
             ),
           ],
@@ -670,8 +872,12 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
           ElevatedButton(
             onPressed: () async {
               final input = ctrl.text.trim();
-              if (input.isEmpty) { Navigator.pop(ctx); return; }
-              String ip; int port = 81;
+              if (input.isEmpty) {
+                Navigator.pop(ctx);
+                return;
+              }
+              String ip;
+              int port = 81;
               if (input.contains(':') && !input.startsWith('http')) {
                 final parts = input.split(':');
                 ip = parts[0];
@@ -684,14 +890,16 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
               if (!mounted) return;
               Navigator.pop(ctx);
               setState(() {});
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Đã lưu: $ip:$port'), backgroundColor: ac.success));
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                  content: Text('Đã lưu: $ip:$port'),
+                  backgroundColor: ac.success));
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: ac.cameraColor.withOpacity(0.2),
               foregroundColor: ac.cameraColor,
               elevation: 0,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
             ),
             child: const Text('Lưu'),
           ),

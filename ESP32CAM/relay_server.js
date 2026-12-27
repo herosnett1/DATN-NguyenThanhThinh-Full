@@ -8,7 +8,7 @@ const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
 // Cấu hình
-const ESP32_IP = process.env.ESP32_IP || '192.168.1.200';  // IP ESP32-CAM — đổi khi setup mới
+const ESP32_IP = '192.168.110.38';  // ⚠️ IP ESP32-CAM
 const RELAY_PORT = 8080;
 const PYTHON_PORT = 5000;
 

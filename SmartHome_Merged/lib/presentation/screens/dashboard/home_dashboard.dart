@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../core/theme/app_theme.dart';
 import '../../../core/config/app_config.dart';
 import '../../../core/services/mqtt_service.dart';
@@ -13,7 +15,7 @@ import '../lights/living_room_light_screen.dart';
 import '../notifications/notifications_screen.dart';
 
 // ── Màu gradient từ SmartHomePageUI ──────────────────────────
-const _kPrimary   = Color(0xFF48c9e2);
+const _kPrimary = Color(0xFF48c9e2);
 const _kSecondary = Color(0xFF5593f8);
 
 class HomeDashboard extends StatefulWidget {
@@ -27,11 +29,13 @@ class _HomeDashboardState extends State<HomeDashboard> {
   final _notifSvc = AppNotificationService.instance;
 
   List<Map<String, dynamic>> _lights = [];
-  final Map<String, bool>   _lightStates = {};
-  final Map<String, double> _lightWatts  = {};
+  final Map<String, bool> _lightStates = {};
+  final Map<String, double> _lightWatts = {};
 
   bool _doorLocked = true;
   Key _streamKey = UniqueKey();
+  bool _isScanning = false;
+  Timer? _scanTimer;
   Timer? _retryTimer;
 
   Map<String, dynamic>? _faceBbox;
@@ -61,7 +65,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
         for (final d in _lights) {
           final room = d['room'] as String;
           _lightStates[room] = (d['state'] as String?)?.toUpperCase() == 'ON';
-          _lightWatts[room]  = (d['watt'] as num?)?.toDouble() ?? 0;
+          _lightWatts[room] = (d['watt'] as num?)?.toDouble() ?? 0;
         }
       });
     }
@@ -73,13 +77,15 @@ class _HomeDashboardState extends State<HomeDashboard> {
 
   @override
   void dispose() {
-    DeviceConfigService.instance.aiServerNotifier.removeListener(_onEsp32Changed);
+    DeviceConfigService.instance.aiServerNotifier
+        .removeListener(_onEsp32Changed);
     DatabaseHelper.deviceListNotifier.removeListener(_loadDevices);
     DatabaseHelper.deviceStateNotifier.removeListener(_loadDevices);
     _deviceSub?.cancel();
     _faceSub?.cancel();
     _bboxSub?.cancel();
     _powerSub?.cancel();
+    _scanTimer?.cancel();
     _retryTimer?.cancel();
     _bboxClearTimer?.cancel();
     super.dispose();
@@ -92,7 +98,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
 
     _deviceSub = MQTTService().deviceStateStream.listen((event) {
       final topic = event['topic'] as String;
-      final data  = event['data']  as Map<String, dynamic>;
+      final data = event['data'] as Map<String, dynamic>;
       final state = (data['state'] as String? ?? '').toUpperCase();
       if (!mounted) return;
       final parts = topic.split('/');
@@ -109,9 +115,10 @@ class _HomeDashboardState extends State<HomeDashboard> {
     _faceSub = MQTTService().faceRecognitionStream.listen((event) {
       if (!mounted) return;
       final topic = event['topic'] as String;
-      final data  = event['data']  as Map<String, dynamic>;
+      final data = event['data'] as Map<String, dynamic>;
       if (topic == AppConfig.topicFaceResult &&
           (data['matched'] as bool? ?? false)) {
+        _stopFaceScanIndicator();
         final name = data['name'] as String? ?? '';
         _showBanner('Xin chào $name! Chào mừng về nhà', Colors.green);
       } else if (topic == AppConfig.topicFaceAlert) {
@@ -122,14 +129,14 @@ class _HomeDashboardState extends State<HomeDashboard> {
     _powerSub = MQTTService().devicePowerStream.listen((event) {
       if (!mounted) return;
       final topic = event['topic'] as String;
-      final data  = event['data']  as Map<String, dynamic>;
+      final data = event['data'] as Map<String, dynamic>;
       final parts = topic.split('/');
       if (parts.length >= 4) {
         final room = parts[3];
         final watt = (data['watt'] as num?)?.toDouble() ?? 0;
         setState(() => _lightWatts[room] = watt);
-        DatabaseHelper.instance.updateDeviceWatt(room, watt,
-            userId: AuthService.instance.userId);
+        DatabaseHelper.instance
+            .updateDeviceWatt(room, watt, userId: AuthService.instance.userId);
       }
     });
 
@@ -175,27 +182,70 @@ class _HomeDashboardState extends State<HomeDashboard> {
     MQTTService().controlDoor('front_door', v ? 'LOCK' : 'UNLOCK');
   }
 
+  Future<void> _toggleFaceScan() async {
+    final wasScanning = _isScanning;
+    final url = wasScanning ? AppConfig.scanStopUrl : AppConfig.scanStartUrl;
+    setState(() => _isScanning = !_isScanning);
+    try {
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'duration': 15}),
+          )
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200 && mounted) {
+        setState(() => _isScanning = wasScanning);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Lỗi: ${res.statusCode}')),
+        );
+        return;
+      }
+      if (!mounted) return;
+      _scanTimer?.cancel();
+      if (wasScanning) {
+        _scanTimer = null;
+      } else {
+        _scanTimer = Timer(const Duration(seconds: 15), _stopFaceScanIndicator);
+      }
+    } catch (_) {
+      if (!wasScanning) {
+        _scanTimer?.cancel();
+        _scanTimer = null;
+      }
+      if (mounted) {
+        setState(() => _isScanning = wasScanning);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Không kết nối được máy chủ AI')),
+        );
+      }
+    }
+  }
+
+  void _stopFaceScanIndicator() {
+    _scanTimer?.cancel();
+    _scanTimer = null;
+    if (mounted && _isScanning) setState(() => _isScanning = false);
+  }
+
   void _showBanner(String msg, Color color) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(
-        content: Text(msg,
-            style: const TextStyle(fontWeight: FontWeight.w600)),
+        content: Text(msg, style: const TextStyle(fontWeight: FontWeight.w600)),
         backgroundColor: color,
         duration: const Duration(seconds: 5),
         behavior: SnackBarBehavior.floating,
         margin: const EdgeInsets.all(16),
-        shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       ));
   }
 
   int get _lightsOn => _lightStates.values.where((v) => v).length;
 
   double get _totalWatt {
-    final validRooms =
-        _lights.map((d) => d['room'] as String).toSet();
+    final validRooms = _lights.map((d) => d['room'] as String).toSet();
     return _lightWatts.entries
         .where((e) => validRooms.contains(e.key))
         .fold(0.0, (a, b) => a + b.value);
@@ -212,7 +262,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.of(context).size;
-    final ac   = AC.of(context);
+    final ac = AC.of(context);
 
     return Scaffold(
       backgroundColor: const Color(0xFFF5F7FA),
@@ -256,7 +306,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
           width: size.width,
           decoration: const BoxDecoration(
             borderRadius: BorderRadius.only(
-              bottomLeft:  Radius.circular(30),
+              bottomLeft: Radius.circular(30),
               bottomRight: Radius.circular(30),
             ),
             image: DecorationImage(
@@ -267,7 +317,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
           child: Container(
             decoration: BoxDecoration(
               borderRadius: const BorderRadius.only(
-                bottomLeft:  Radius.circular(30),
+                bottomLeft: Radius.circular(30),
                 bottomRight: Radius.circular(30),
               ),
               gradient: LinearGradient(
@@ -276,7 +326,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
                   _kPrimary.withOpacity(0.92),
                 ],
                 begin: Alignment.topLeft,
-                end:   Alignment.bottomRight,
+                end: Alignment.bottomRight,
               ),
             ),
           ),
@@ -299,7 +349,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                         return GestureDetector(
                           onTap: () => AvatarService.instance.pickFromGallery(),
                           child: Container(
-                            width: 44, height: 44,
+                            width: 44,
+                            height: 44,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               border: Border.all(
@@ -359,7 +410,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Container(
-                              width: 6, height: 6,
+                              width: 6,
+                              height: 6,
                               decoration: BoxDecoration(
                                 color: connected
                                     ? Colors.greenAccent
@@ -369,7 +421,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
                             ),
                             const SizedBox(width: 5),
                             Text(
-                              connected ? 'Online' : 'Offline',
+                              connected ? 'Đã kết nối' : 'Mất kết nối',
                               style: const TextStyle(
                                   color: Colors.white,
                                   fontSize: 11,
@@ -405,7 +457,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                             ),
                             if (count > 0)
                               Positioned(
-                                right: 4, top: 4,
+                                right: 4,
+                                top: 4,
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(
                                       horizontal: 5, vertical: 2),
@@ -433,7 +486,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
 
                 // Title
                 const Text(
-                  'My Home',
+                  'Nhà của tôi',
                   style: TextStyle(
                       color: Colors.white,
                       fontSize: 26,
@@ -444,16 +497,12 @@ class _HomeDashboardState extends State<HomeDashboard> {
                 const SizedBox(height: 8),
                 Row(
                   children: [
-                    _buildStatChip(
-                        Icons.lightbulb_rounded,
-                        '$_lightsOn đèn bật',
-                        Colors.white),
+                    _buildStatChip(Icons.lightbulb_rounded,
+                        '$_lightsOn đèn bật', Colors.white),
                     const SizedBox(width: 10),
                     if (_totalWatt > 0)
-                      _buildStatChip(
-                          Icons.bolt_rounded,
-                          '${_totalWatt.round()}W',
-                          Colors.white),
+                      _buildStatChip(Icons.bolt_rounded,
+                          '${_totalWatt.round()}W', Colors.white),
                     const SizedBox(width: 10),
                     _buildStatChip(
                         _doorLocked
@@ -468,7 +517,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
 
                 // Rooms label
                 const Text(
-                  'Rooms',
+                  'Phòng',
                   style: TextStyle(
                       color: Colors.white,
                       fontSize: 17,
@@ -486,7 +535,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: const Text(
-                      'Chưa có phòng — vào Devices → + để thêm',
+                      'Chưa có phòng — vào Thiết bị → + để thêm',
                       style: TextStyle(color: Colors.white70, fontSize: 12),
                     ),
                   )
@@ -495,12 +544,11 @@ class _HomeDashboardState extends State<HomeDashboard> {
                     height: size.height * 0.13,
                     child: ListView.separated(
                       scrollDirection: Axis.horizontal,
-                      separatorBuilder: (_, __) =>
-                          const SizedBox(width: 12),
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
                       itemCount: roomKeys.length,
                       itemBuilder: (ctx, i) {
-                        final room  = roomKeys[i];
-                        final isOn  = _lightStates[room] ?? false;
+                        final room = roomKeys[i];
+                        final isOn = _lightStates[room] ?? false;
                         final label = _roomLabel(room);
                         return GestureDetector(
                           onTap: () => Navigator.push(
@@ -541,7 +589,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                                 ),
                                 // Label + status
                                 Positioned(
-                                  bottom: 10, left: 12,
+                                  bottom: 10,
+                                  left: 12,
                                   child: Column(
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
@@ -591,9 +640,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
           const SizedBox(width: 4),
           Text(label,
               style: TextStyle(
-                  color: color,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600)),
+                  color: color, fontSize: 12, fontWeight: FontWeight.w600)),
         ],
       ),
     );
@@ -630,24 +677,23 @@ class _HomeDashboardState extends State<HomeDashboard> {
                   ),
                   const SizedBox(width: 8),
                   Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 4),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     decoration: BoxDecoration(
                       color: Colors.red.withOpacity(0.12),
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                          color: Colors.red.withOpacity(0.4)),
+                      border: Border.all(color: Colors.red.withOpacity(0.4)),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Container(
-                            width: 6, height: 6,
+                            width: 6,
+                            height: 6,
                             decoration: const BoxDecoration(
-                                color: Colors.red,
-                                shape: BoxShape.circle)),
+                                color: Colors.red, shape: BoxShape.circle)),
                         const SizedBox(width: 6),
-                        const Text('LIVE',
+                        const Text('TRỰC TIẾP',
                             style: TextStyle(
                                 color: Colors.red,
                                 fontSize: 10,
@@ -673,8 +719,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                       key: _streamKey,
                       stream: AppConfig.streamUrl,
                       error: (ctx, err, stack) {
-                        WidgetsBinding.instance.addPostFrameCallback(
-                            (_) => _onStreamError());
+                        WidgetsBinding.instance
+                            .addPostFrameCallback((_) => _onStreamError());
                         return _buildCamOffline();
                       },
                     )
@@ -682,12 +728,13 @@ class _HomeDashboardState extends State<HomeDashboard> {
                     _buildCamOffline(),
                   if (_faceBbox != null)
                     Positioned.fill(
-                      child: CustomPaint(
-                          painter: _FaceBoxPainter(_faceBbox!)),
+                      child: CustomPaint(painter: _FaceBoxPainter(_faceBbox!)),
                     ),
                   // Gradient bottom overlay
                   Positioned(
-                    bottom: 0, left: 0, right: 0,
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
                     child: Container(
                       height: 60,
                       decoration: BoxDecoration(
@@ -704,7 +751,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                   ),
                   // Door control button
                   Positioned(
-                    bottom: 10, right: 12,
+                    bottom: 10,
+                    right: 12,
                     child: GestureDetector(
                       onTap: () => _toggleDoor(!_doorLocked),
                       child: Container(
@@ -743,23 +791,42 @@ class _HomeDashboardState extends State<HomeDashboard> {
               ),
             ),
           ),
+          const SizedBox(height: 12),
+          Center(
+            child: ElevatedButton.icon(
+              onPressed: _toggleFaceScan,
+              icon: Icon(_isScanning
+                  ? Icons.stop_circle
+                  : Icons.face_retouching_natural),
+              label: Text(_isScanning ? 'Dừng quét' : 'Quét mở cửa'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isScanning ? Colors.red : Colors.green,
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 40),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 
   Widget _buildCamOffline() => Container(
-    color: Colors.grey.shade300,
-    child: const Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(Icons.videocam_off_rounded, color: Colors.grey, size: 40),
-        SizedBox(height: 8),
-        Text('Camera offline',
-            style: TextStyle(color: Colors.grey, fontSize: 12)),
-      ],
-    ),
-  );
+        color: Colors.grey.shade300,
+        child: const Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.videocam_off_rounded, color: Colors.grey, size: 40),
+            SizedBox(height: 8),
+            Text('Camera ngoại tuyến',
+                style: TextStyle(color: Colors.grey, fontSize: 12)),
+          ],
+        ),
+      );
 
   // ── DEVICES GRID (từ SmartHomePageUI) ───────────────────────
   Widget _buildDevicesGrid(Size size, AC ac) {
@@ -768,7 +835,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text('Devices',
+          const Text('Thiết bị',
               style: TextStyle(
                   color: Colors.black87,
                   fontSize: 17,
@@ -792,8 +859,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                 Icons.camera_outlined,
                 'Camera',
                 DeviceConfigService.instance.hasEsp32Ip
-                    ? 'Online'
-                    : 'Offline',
+                    ? 'Đang hoạt động'
+                    : 'Ngoại tuyến',
               ),
             ],
           ),
@@ -806,9 +873,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
               _buildDeviceCard(
                 size,
                 _doorLocked ? Colors.green : Colors.orange,
-                _doorLocked
-                    ? Icons.lock_rounded
-                    : Icons.lock_open_rounded,
+                _doorLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
                 'Khoá cửa',
                 _doorLocked ? 'Đã khoá' : 'Đang mở',
               ),
@@ -818,8 +883,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
                 Icons.mic_rounded,
                 'Giọng nói',
                 MQTTService().voiceMicOnlineNotifier.value
-                    ? 'Online'
-                    : 'Offline',
+                    ? 'Đang hoạt động'
+                    : 'Ngoại tuyến',
               ),
             ],
           ),
@@ -856,8 +921,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
       padding: const EdgeInsets.all(2),
       child: Card(
         elevation: 2,
-        shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         child: SizedBox(
           height: size.height * 0.1,
           width: size.width * 0.42,
@@ -873,9 +937,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
                       fontWeight: FontWeight.bold,
                       fontSize: 14)),
               subtitle: Text(subtitle,
-                  style: const TextStyle(
-                      color: Colors.grey,
-                      fontSize: 12)),
+                  style: const TextStyle(color: Colors.grey, fontSize: 12)),
             ),
           ),
         ),
@@ -890,7 +952,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text('Scenes',
+          const Text('Kịch bản',
               style: TextStyle(
                   color: Colors.black87,
                   fontSize: 17,
@@ -949,14 +1011,12 @@ class _HomeDashboardState extends State<HomeDashboard> {
     );
   }
 
-  Widget _buildSceneCard(
-      IconData icon, String title, VoidCallback onTap) {
+  Widget _buildSceneCard(IconData icon, String title, VoidCallback onTap) {
     return GestureDetector(
       onTap: onTap,
       child: Card(
         elevation: 2,
-        shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         child: SizedBox(
           height: 56,
           width: 150,
@@ -979,11 +1039,11 @@ class _HomeDashboardState extends State<HomeDashboard> {
   String _roomLabel(String key) {
     const map = {
       'living_room': 'Phòng khách',
-      'bedroom':     'Phòng ngủ',
-      'kitchen':     'Nhà bếp',
-      'bathroom':    'Nhà vệ sinh',
-      'bedroom2':    'Phòng ngủ 2',
-      'garage':      'Nhà xe',
+      'bedroom': 'Phòng ngủ',
+      'kitchen': 'Nhà bếp',
+      'bathroom': 'Nhà vệ sinh',
+      'bedroom2': 'Phòng ngủ 2',
+      'garage': 'Nhà xe',
     };
     return map[key] ?? key;
   }

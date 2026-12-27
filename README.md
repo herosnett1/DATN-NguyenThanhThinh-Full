@@ -3,10 +3,13 @@
 ## Nội dung
 
 - **ESP32CAM**: Code và hướng dẫn cho ESP32-CAM (nhận diện khuôn mặt)
-- **ESP32MIC**: Code cho ESP32 với microphone (điều khiển giọng nói)
 - **ESP32S3**: Code cho ESP32-S3 (điều khiển relay qua MQTT)
 - **SmartHome_Merged**: Flutter app (phiên bản merged)
-- **BaoCao_NguyenThanhThinh.docx**: Báo cáo đồ án tốt nghiệp
+- **render-backend**: Backend Node.js dùng cho dịch vụ Render
+- **BaoCao_NguyenThanhThinh_2251068257.docx**: Báo cáo đồ án tốt nghiệp
+- **BaoCao_NguyenThanhThinh_2251068257.pdf**: Báo cáo PDF
+- **TT_NguyenThanhThinh_2251068257.pptx.pdf**: Slide thuyết trình (PDF)
+- **NguyenThanhThinh_2251068257.mp4**: Video thuyết trình
 
 ## Công nghệ
 

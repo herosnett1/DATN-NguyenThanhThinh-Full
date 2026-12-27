@@ -1,82 +1,93 @@
 # HỆ THỐNG NHẬN DIỆN KHUÔN MẶT ESP32-CAM
 
-## 📋 TỔNG QUAN HỆ THỐNG (KIẾN TRÚC CLOUD HIỆN TẠI)
+## 📋 TỔNG QUAN HỆ THỐNG
 
-Hệ thống nhận diện khuôn mặt sử dụng **ESP32-CAM** (BLE provisioning + MJPEG stream + HTTPS push), **AI Python Server trên Render Cloud** (`https://smarthome-face-ai.onrender.com`), **EMQX Cloud MQTT**, và **Flutter App**.
+Hệ thống nhận diện khuôn mặt sử dụng ESP32-CAM, AI Python, Relay Server Node.js và Flutter App.
 
 ```
-┌─────────────┐   HTTPS POST /api/recognize (2s/lần)   ┌──────────────────────┐
-│  ESP32-CAM  │───────────────────────────────────────▶│  Python AI (Render)  │
-│  (Camera)   │                                        │  MediaPipe + HOG/LBP │
-└─────────────┘                                        │  + SQLite members.db │
-       │                                               └──────────────────────┘
-       │ MJPEG Stream (:81/stream)                                │
-       ▼                                                          │ MQTT TLS (:8883)
-┌─────────────┐              EMQX Cloud Broker                    ▼
-│ Flutter App │◀───────────────────────────────────────── home/face_recognition/*
-└─────────────┘                                           (result / alert / bbox)
+┌─────────────┐      ┌──────────────┐      ┌─────────────┐      ┌──────────────┐
+│  ESP32-CAM  │─────▶│ Relay Server │─────▶│  Python AI  │─────▶│   Database   │
+│  (Camera)   │      │   (Node.js)  │      │  (MediaPipe)│      │  (SQLite)    │
+└─────────────┘      └──────────────┘      └─────────────┘      └──────────────┘
+       │                     │                      │                     │
+       └─────────────────────┴──────────────────────┴─────────────────────┘
+                                      │
+                               ┌──────▼──────┐
+                               │ Flutter App │
+                               │   (Mobile)  │
+                               └─────────────┘
 ```
-
-> **Lưu ý:** Kiến trúc cũ dùng `esp32cam_optimized.ino` + `relay_server.js` (chạy trên PC LAN) đã được thay thế bằng `esp32cam_ble_provisioning.ino` đẩy ảnh trực tiếp lên Render Cloud AI Server để hoạt động 24/7 không cần PC.
 
 ---
 
-## 🔧 CẤU TRÚC HỆ THỐNG HIỆN TẠI
+## 🔧 CẤU TRÚC HỆ THỐNG
 
 ### 1. ESP32-CAM (Hardware + Firmware)
-**File:** `ESP32CAM/esp32cam_ble_provisioning/esp32cam_ble_provisioning.ino`
+**File:** `ESP32CAM/esp32cam_optimized/esp32cam_optimized.ino`
 
 **Chức năng:**
-- Cấu hình WiFi qua BLE (lưu vào NVS `Preferences`, tắt BLE trước khi restart sang chế độ WiFi + Camera)
-- Nhận IP động qua DHCP (tương thích cả router lẫn điểm phát sóng điện thoại)
-- Stream video MJPEG realtime (`:81/stream`) cho Flutter và `/capture` (`:80/capture`)
-- Tự động chụp và đẩy ảnh JPEG mỗi 2 giây qua HTTPS `POST /api/recognize` lên Render AI Server
+- Stream video MJPEG realtime
+- Chụp ảnh single frame
+- Cung cấp HTTP endpoints
 
 **Thư viện sử dụng:**
 ```cpp
-#include "esp_camera.h"        // Camera driver
-#include "esp_http_server.h"   // HTTP stream/capture server
-#include <WiFi.h>              // WiFi DHCP
-#include <HTTPClient.h>        // HTTPS POST lên Render
-#include <WiFiClientSecure.h>  // TLS client
-#include <Preferences.h>       // Lưu WiFi vào NVS
-#include <ESPmDNS.h>           // Broadcast esp32cam.local
-#include <BLEDevice.h>         // BLE WiFi Provisioning
+#include "esp_camera.h"  // Camera driver
+#include <WiFi.h>        // WiFi connection
 ```
 
 **Cấu hình camera:**
 - Resolution: QVGA (320x240)
-- JPEG Quality: 12
-- Frame Buffer: 4 (`CAMERA_FB_IN_PSRAM`, `CAMERA_GRAB_LATEST`)
-- Clock: 20MHz
-- Target Stream FPS: 5 FPS
+- JPEG Quality: 12 (cao)
+- Frame Buffer: 2 (double buffering)
+- Clock: 10MHz
+- Target FPS: 10
 
-**Endpoints trên ESP32-CAM:**
-- `GET :81/stream` → MJPEG stream cho Flutter
-- `GET :80/capture` → Single frame JPEG
-- `GET :80/status` → Camera status
+**Endpoints:**
+- `GET /stream` → MJPEG stream
+- `GET /capture` → Single frame JPEG
+- `GET /status` → Camera status
+- `GET /config?quality=X&brightness=Y` → Runtime config
+
 
 ---
 
-### 2. Python AI Server (Render Cloud)
-**File:** `ESP32CAM/face_recognition_advanced.py` | **Dependencies:** `ESP32CAM/requirements.txt` | **Python:** `3.11.11` (`.python-version`)
+### 2. Relay Server (Node.js)
+**File:** `ESP32CAM/relay_server.js`
 
 **Chức năng:**
-- Nhận ảnh JPEG trực tiếp qua `POST /api/recognize` (tắt vòng lặp `/capture` nội bộ khi chạy cloud, bật qua `ENABLE_CAPTURER=true` nếu chạy LAN)
-- Phát hiện khuôn mặt bằng **MediaPipe 0.10.14** (`mp.solutions.face_detection`)
-- Trích xuất đặc trưng nhẹ `hog_lbp_color_v2` (HOG + LBP + Grayscale 32x32 + HSV Color Histogram) để chạy mượt dưới giới hạn 512 MB RAM của Render Free
-- Lưu mẫu & thành viên trong SQLite (`members.db` + thư mục `img/`, chuẩn hóa đường dẫn Windows/Linux qua `_resolve_pose_path`)
-- Publish kết quả nhận diện lên **EMQX Cloud** (`home/face_recognition/result`, `home/face_recognition/alert`, `home/face_recognition/bbox`)
-- API quản lý thành viên cho Flutter: `/members`, `/enroll`, `/delete`, `/train`, `/status`, `/health`
+- Lấy frame từ ESP32-CAM và broadcast cho nhiều client
+- Proxy requests giữa Flutter và Python AI
+- Quản lý tần suất stream thông minh
+
+**Thư viện sử dụng:**
+```javascript
+const express = require('express');      // Web server
+const http = require('http');            // HTTP server
+const WebSocket = require('ws');         // WebSocket cho stream
+const axios = require('axios');          // HTTP client
+```
+
+**Tần suất stream:**
+- Khởi động: 1 FPS (1 frame/giây)
+- Có face: 2 FPS (0.5s/frame)
+- Không có face: 1 FPS
+- Quá tải: 0.1 FPS (10s/frame)
+
+**Endpoints:**
+- `GET /stream` → MJPEG stream (100ms interval)
+- `GET /capture` → Single frame từ ESP32
+- `POST /recognize` → Proxy đến Python AI
+- `POST /auto_capture_compare` → Nhận diện 4 ảnh
+- `POST /enroll` → Đăng ký user
+- `GET /members` → Danh sách user
+- `POST /delete` → Xóa user
+- `GET /status` → Server status
+
 
 ---
 
-### 3. Legacy Relay Server (Node.js - tùy chọn chạy LAN cũ)
-**File:** `ESP32CAM/relay_server.js` (giữ lại tham khảo cho mô hình LAN cũ, không bắt buộc khi dùng Render Cloud).
-
-*(Bên dưới là tài liệu tham khảo chi tiết thuật toán & hướng dẫn cũ)*
-
----
+### 3. Python AI Server
 **File:** `ESP32CAM/face_recognition_advanced.py`
 
 **Chức năng:**
