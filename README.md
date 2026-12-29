@@ -8,7 +8,7 @@
 - **render-backend**: Backend Node.js dùng cho dịch vụ Render
 - **BaoCao_NguyenThanhThinh_2251068257.docx**: Báo cáo đồ án tốt nghiệp
 - **BaoCao_NguyenThanhThinh_2251068257.pdf**: Báo cáo PDF
-- **TT_NguyenThanhThinh_2251068257.pptx.pdf**: Slide thuyết trình (PDF)
+- **ThuyetTrinh_NguyenThanhThinh_2251068257.pptx**: Slide thuyết trình (PowerPoint)
 - **NguyenThanhThinh_2251068257.mp4**: Video thuyết trình
 
 ## Công nghệ
